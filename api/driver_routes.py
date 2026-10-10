@@ -38,13 +38,15 @@ def _validate_driver_payload(payload: dict, created_by: str):
     uni_id = payload.get("uni_id") # Acts as Employee ID for drivers
     password = payload.get("password")
     phone = payload.get("phone")
+    bus_id = payload.get("bus_id")
+    route_id = payload.get("route_id")
 
     stop_id = payload.get("stop_id") # Usually null for drivers, but supported by schema
     meta = payload.get("meta", {})  
 
     # Phone is strictly required for phone-based login
-    if not all([name, email, password, uni_id, phone]):
-        return None, "name, email, password, uni_id, and phone are required"
+    if not all([name, email, password, uni_id, phone , bus_id, route_id ]):
+        return None, "name, email, password, uni_id, bus_id, route_id and phone are required"
 
     if not isinstance(meta, dict):
         return None, "meta must be an object"
@@ -60,6 +62,8 @@ def _validate_driver_payload(payload: dict, created_by: str):
         "is_active": True,
         "created_by": created_by,
         "meta": meta,
+        "bus_id" : bus_id,
+        "route_id" : route_id
     }, None
 
 
@@ -74,6 +78,8 @@ def _public_driver(user: dict) -> dict:
         "stop_id": user.get("stop_id"),
         "meta": user.get("meta", {}),
         "is_active": user.get("is_active", True),
+        "bus_id" : user.get("bus_id"),
+        "route_id" : user.get("route_id")
     }
 
 

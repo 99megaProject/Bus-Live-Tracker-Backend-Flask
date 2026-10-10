@@ -6,6 +6,7 @@ per role.
 
 from functools import wraps
 from flask import request
+from typing import Iterable
 
 from config import Config
 from services.auth_service import AuthService
@@ -26,15 +27,23 @@ def _extract_token() -> str | None:
     return None
 
 
-def token_required(role: str | None = None):
+
+def token_required(role: str | Iterable[str] | None = None):
     """
     Generic auth guard.
 
     Usage:
-        @token_required()             # any authenticated role
-        @token_required(role="admin") # must be an admin
-        @token_required(role="driver")# must be a driver
+        @token_required()                              # any authenticated role
+        @token_required(role="admin")                  # admin only
+        @token_required(role=("student", "teacher"))   # any of these roles
     """
+    # Normalise to a set of allowed roles (or None = any role)
+    if role is None:
+        allowed_roles = None
+    elif isinstance(role, str):
+        allowed_roles = {role}
+    else:
+        allowed_roles = set(role)
 
     def decorator(f):
         @wraps(f)
@@ -47,16 +56,17 @@ def token_required(role: str | None = None):
             if err:
                 return error(err, 401)
 
-            if role is not None and payload.get("role") != role:
+            token_role = payload.get("role")
+
+            if allowed_roles is not None and token_role not in allowed_roles:
                 return error("You are not authorized to access this resource", 403)
 
             user_id = payload.get("id")
-            token_role = payload.get("role")
 
             if not AuthService.is_session_valid(token_role, user_id, payload.get("jti")):
                 return error("Session expired or you've logged in from another device", 401)
 
-            request.user = payload  # generic — every role's routes read from this
+            request.user = payload
             return f(*args, **kwargs)
 
         return wrapper
@@ -70,7 +80,8 @@ admin_required = token_required(role="admin")
 student_required = token_required(role="student")
 teacher_required = token_required(role="teacher")
 driver_required = token_required(role="driver")
-
+# Any logged-in non-admin user
+member_required = token_required(role=("student", "teacher", "driver"))
 
 def root_admin_required(f):
     """Stricter variant: must be an admin AND the root admin."""

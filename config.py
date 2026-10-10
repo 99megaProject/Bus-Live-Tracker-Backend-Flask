@@ -24,8 +24,11 @@ class Config:
 
     # Auth cookie (used by admin/student/teacher/driver login alike)
     ACCESS_TOKEN_COOKIE_NAME = "access_token"
-    COOKIE_SECURE = FLASK_ENV != "development"  # must be True in prod (HTTPS only)
+    # COOKIE_SECURE = FLASK_ENV != "development"  # must be True in prod (HTTPS only)
     COOKIE_SAMESITE = "Lax"  # use "None" (+ COOKIE_SECURE=True) if frontend is on a different domain
+
+    COOKIE_SECURE = False      # True only when you serve over HTTPS
+    # COOKIE_SAMESITE = "Lax"
 
     @staticmethod
     def validate():

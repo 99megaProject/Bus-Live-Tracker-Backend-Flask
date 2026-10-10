@@ -10,14 +10,18 @@ from api.eta_engine import eta_bp
 from api.contribution_engine import contrib_bp
 
 
+import os
+from debug_engine import debug_bp
+
+
 def create_app() -> Flask:
     Config.validate()
 
     app = Flask(__name__)
 
     # Enable CORS for all domains, allowing cookies/credentials
-    # CORS(app, supports_credentials=True)
-    CORS(app, origins=["http://localhost:5173","http://10.133.200.19:5173"], supports_credentials=True)
+    CORS(app, supports_credentials=True)
+    # CORS(app, origins=["http://localhost:5173","http://10.133.200.19:5173"], supports_credentials=True)
 
     app.register_blueprint(admin_bp)
     app.register_blueprint(student_bp)
@@ -25,6 +29,13 @@ def create_app() -> Flask:
     app.register_blueprint(driver_bp)
     app.register_blueprint(eta_bp)
     app.register_blueprint(contrib_bp)
+
+   
+
+    if os.getenv("ENABLE_DEBUG_ROUTES") == "1":
+        app.register_blueprint(debug_bp)
+
+
 
     @app.get("/health")
     def health():

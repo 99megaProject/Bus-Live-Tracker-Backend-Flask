@@ -2,290 +2,218 @@ import json
 from datetime import datetime, timedelta
 
 from services.cache import Cache
+from services.database import Database
+from utils import clock
 
-def parse_supabase_time(time_str: str) -> datetime | None:
-    """
-    Converts Supabase time string (HH:MM:SS) into a full datetime object for TODAY.
-    This prevents the '1900-01-01' bug when doing timedelta math.
-    """
+STATE_TTL = 6 * 3600
+OVERDUE_RELEASE_MIN = 10   # stop trusting a "not-arrived" report this long after its ETA
+DWELL_MIN = 2
+
+
+class BusStateError(Exception):
+    def __init__(self, message: str, status: int):
+        super().__init__(message)
+        self.message, self.status = message, status
+
+
+# ---------- time helpers ----------
+def parse_supabase_time(time_str, today=None) -> datetime | None:
+    """'HH:MM[:SS]' -> datetime on `today` (defaults to the app clock's date)."""
     if not time_str:
         return None
-    
-    # Parse just the time portion
-    parsed_time = datetime.strptime(str(time_str), "%H:%M:%S").time()
-    
-    # Combine with today's date so math against datetime.now() works perfectly
-    return datetime.combine(datetime.today(), parsed_time)
+    s = str(time_str).split(".")[0].split("+")[0]
+    fmt = "%H:%M:%S" if s.count(":") == 2 else "%H:%M"
+    t = datetime.strptime(s, fmt).time()
+    return datetime.combine(today or clock.now().date(), t)
 
 
 def time_diff_minutes(time1_str: str, time2_str: str) -> float:
-    t1 = parse_supabase_time(time1_str)
-    t2 = parse_supabase_time(time2_str)
-    
+    t1, t2 = parse_supabase_time(time1_str), parse_supabase_time(time2_str)
     if not t1 or not t2:
         return 0.0
-        
     return (t2 - t1).total_seconds() / 60.0
 
 
-
-# current_time = datetime.now().replace(hour=8, minute=21)
-
-
-def get_journey_status(dist_m: float, time_min: float, default_time: datetime, curr_stop_name: str, next_stop_name: str) -> str:
-    if not default_time:
-        return "status unknown"
-
-    print(dist_m,time_min,default_time,curr_stop_name,next_stop_name)
-
-    # 1. Calculate elapsed time in minutes
-    current_time = datetime.now()
-    # current_time = datetime.now().replace(hour=8, minute=21)
-
-    time_diff = current_time - default_time
-    elapsed_time_min = time_diff.total_seconds() / 60.0
-    
-    # Ensure elapsed time isn't negative if departing early
-    elapsed_time_min = max(0, elapsed_time_min)
-
-    # 2. Calculate speed (Meters per Minute)
-    # Default to 0 if time_min is missing or 0 to prevent division by zero errors
-    speed = (dist_m / time_min) if time_min and time_min > 0 else 0
-    
-    # 3. Calculate covered and uncovered distance
-    covered_dist = speed * elapsed_time_min
-    uncovered_dist = (dist_m or 0) - covered_dist
-    
-    # Prevent negative uncovered distance if delayed past expected arrival
-    uncovered_dist = max(0, uncovered_dist)
-    
-    # 4. Format the distance
-    if uncovered_dist >= 1000:
-        km_dist = uncovered_dist / 1000
-        formatted_dist = f"{km_dist:.1f}".rstrip('0').rstrip('.') + "km"
-    else:
-        rounded_m = int(round(uncovered_dist / 100.0) * 100)
-        formatted_dist = f"{rounded_m}m"
-
-    # 5. Determine the output string
-    if elapsed_time_min < 1:
-        return f"departed {curr_stop_name}"
-    elif not next_stop_name:
-        return f"arrived at {curr_stop_name}"
-    elif  formatted_dist=='0m':
-        return f"arrived at {next_stop_name}"
-    else:
-        return f"{formatted_dist} to {next_stop_name}"
-    
+def fmt_dist(m: float) -> str:
+    if m >= 1000:
+        return f"{m / 1000:.1f}".rstrip("0").rstrip(".") + "km"
+    return f"{int(round(m / 100.0) * 100)}m"
 
 
+def bus_cache_key(bus_number: str, now: datetime | None = None) -> str:
+    now = now or clock.now()
+    return f"bus:{bus_number}:{now:%Y%m%d}"      # date in key => no stale delays across days
 
 
+def _expected(stop: dict, today) -> datetime | None:
+    dt = parse_supabase_time(stop.get("default_time"), today)
+    return dt + timedelta(minutes=stop.get("delayed_by", 0)) if dt else None
 
 
+# ---------- state loading (cache, else build from DB once per day) ----------
+def load_state(bus_number: str, now: datetime | None = None):
+    now = now or clock.now()
+    key = bus_cache_key(bus_number, now)
 
+    raw = Cache.get(key)
+    if raw:
+        return key, json.loads(raw)
 
+    bus = Database.select("buses", filters={"bus_number": bus_number}, single=True)
+    if not bus:
+        raise BusStateError("Bus not found", 404)
+    route_id = bus.get("current_route_id")
+    if not route_id:
+        raise BusStateError("Bus is not currently assigned to an active route", 400)
 
+    route = Database.select("routes", filters={"id": route_id}, columns="id, name", single=True)
+    route_stops = Database.select("route_stops", filters={"route_id": route_id}, order_by="stop_order")
+    if not route_stops:
+        raise BusStateError("No stops found for this route", 404)
 
+    stops_data = Database.select_in("stops", column="id",
+                                    values=[s["stop_id"] for s in route_stops],
+                                    columns="id, name, geom")
+    stops_map = {s["id"]: s for s in stops_data}
 
+    stops = []
+    for idx, rs in enumerate(route_stops):
+        detail = stops_map.get(rs["stop_id"], {})
+        item = {
+            "stop_id": rs["stop_id"],
+            "stop_name": detail.get("name"),
+            "geom": detail.get("geom"),
+            "dist_from_start_m": rs["dist_from_start_m"],
+            "stop_order": rs["stop_order"],
+            "default_time": str(rs["default_time"]) if rs["default_time"] else None,
+            "today_reached_time": None,
+            "delayed_by": 0,
+            "in_btw_dist": None,
+            "in_btw_time": None,
+        }
+        if idx < len(route_stops) - 1:
+            nxt = route_stops[idx + 1]
+            d0, d1 = rs.get("dist_from_start_m"), nxt.get("dist_from_start_m")
+            item["in_btw_dist"] = (d1 - d0) if d0 is not None and d1 is not None else 0
+            item["in_btw_time"] = time_diff_minutes(item["default_time"], str(nxt.get("default_time")))
+        stops.append(item)
 
-# default_time = datetime.now().replace(
-#     hour=8,
-#     minute=5,
-#     second=0,
-#     microsecond=0
-# )
-
-# status = get_journey_status(
-#     dist_m=3750,
-#     time_min=8,  # replace with your actual travel time
-#     default_time=default_time,
-#     curr_stop_name="Current Stop",
-#     next_stop_name="Next Stop"
-# )
-
-# print(status)
-
-
-
-def __calculate_curr_eta(stops,existing_curr_info=None):
-    print("current testing...")
-    current_time = datetime.now()
-    # Testing override:
-    # current_time = datetime.now().replace(hour=8, minute=21)
-
-    last_passed_stop = None
-    last_passed_stop_name = None
-    last_passed_stop_order = -1
-    last_passed_stop_default_time = None
-    next_stop_name = None
-    next_stop_default_time = None
-    next_stop_delayed = 0
-
-    for idx, stop in enumerate(stops):
-        # 1. Parse the Supabase string into a today-anchored datetime[cite: 6]
-        stop_time = parse_supabase_time(stop.get("default_time"))
-        
-        if not stop_time:
-            continue
-            
-        # 2. APPLY DELAY: Shift the expected time into the future based on live data
-        stop_time = stop_time + timedelta(minutes=stop.get('delayed_by', 0))
-        
-        # 3. Check if the stop's scheduled (and delayed) time has passed
-        if stop_time <= current_time:
-            last_passed_stop = stop
-            last_passed_stop_name = stop.get('stop_name')
-            last_passed_stop_order = stop.get('stop_order')
-            last_passed_stop_default_time = stop.get('default_time')
-
-            if idx < len(stops) - 1: 
-                next_stop_name = stops[idx+1].get('stop_name')
-                next_stop_default_time = stops[idx+1].get('default_time')
-                next_stop_delayed = stops[idx+1].get('delayed_by', 0)
-        else:
-            # Assuming stops are ordered, break as soon as we hit a future stop
-            break
-
-    status = "not-reached"
-    current_geom = None
-
-    if last_passed_stop:
-        current_geom = last_passed_stop.get("geom")
-        this_time = parse_supabase_time(last_passed_stop_default_time)
-
-        if this_time:
-            # Ensure we also add the delay to the anchor time used for speed math
-            this_time = this_time + timedelta(minutes=last_passed_stop.get('delayed_by', 0))
-            
-            # Check if more than 1 minute has passed since departure
-            if current_time - this_time > timedelta(minutes=1):
-                dist = last_passed_stop.get('in_btw_dist')
-                time_val = last_passed_stop.get('in_btw_time')
-                
-                status = get_journey_status(
-                    dist_m=dist, 
-                    time_min=time_val, 
-                    default_time=this_time, 
-                    curr_stop_name=last_passed_stop_name, 
-                    next_stop_name=next_stop_name
-                )
-            else:
-                status = f"Departed {last_passed_stop_name}"
-
-        # --- ADD THIS CARRY-OVER LOGIC ---
-        is_verified = False
-        verified_by = "system"
-        
-        if existing_curr_info and existing_curr_info.get("verified"):
-            # If the bus hasn't advanced past the stop the user verified, keep their data
-            if existing_curr_info.get("stop_order") == last_passed_stop_order:
-                status = existing_curr_info.get("status")
-                is_verified = True
-                verified_by = existing_curr_info.get("verified_by")
-    else:
-        return None
-
-    curr_info = {
-        "geom": current_geom, 
-        "last_updated_time": current_time.isoformat(),
-        "stop_name": last_passed_stop_name,
-        "stop_order": last_passed_stop_order,
-        "verified": False,
-         "verified": is_verified,               # Updated
-        "verified_by": verified_by,
-        "status": status,
-        "next_stop_name": next_stop_name,
-        "in_btw_dist": last_passed_stop.get('in_btw_dist'),
-        "time_taken": last_passed_stop.get('in_btw_time'),
-        "next_stop_default_time": next_stop_default_time, 
-        "next_stop_delayed": next_stop_delayed,
-        "delayed_by": last_passed_stop.get('delayed_by', 0),
-        "default_time": last_passed_stop_default_time
+    state = {
+        "route_info": {"route_id": route_id, "route_name": route.get("name") if route else None, "stops": stops},
+        "anchor": None,   # last user-verified event: {stop_order, event, reported_at}
     }
+    Cache.set(key, json.dumps(state), ex=STATE_TTL)
+    return key, state
 
-    return curr_info
 
-
-def get_curr_info(bus_id: str, cache_data: dict = None):
-    """
-    Retrieves current bus info. Uses a fast-path to just update the text if the bus 
-    hasn't breached its next stop ETA, saving CPU cycles.
-    """
-    cache_key = f"bus:{bus_id}"
-
-    print("from cached fn")
-    
-    # 1. Fetch from Redis if not provided[cite: 1]
-    if cache_data is None:
-        raw_data = Cache.get(cache_key)
-        if not raw_data:
-            return None
-        cache_data = json.loads(raw_data)
-        
-    curr_info = cache_data.get("curr_info", {})
-    stops = cache_data.get("route_info", {}).get("stops", [])
-    
+# ---------- the core: pure function, state + clock -> curr_info ----------
+def compute_curr_info(stops: list, anchor: dict | None, now: datetime) -> dict | None:
     if not stops:
         return None
+    today = now.date()
+    exp = [_expected(s, today) for s in stops]
+    if any(e is None for e in exp):
+        return None
+    n = len(stops)
 
-    current_time = datetime.now()
-    # current_time = datetime.now().replace(hour=8, minute=21)
+    anchor_idx = None
+    if anchor:
+        anchor_idx = next((i for i, s in enumerate(stops) if s["stop_order"] == anchor["stop_order"]), None)
 
-    
-    # 2. Fast Path: Check if the current state is still valid
-    if curr_info and curr_info.get("next_stop_default_time"):
-        next_time = parse_supabase_time(curr_info["next_stop_default_time"])
-        delayed_mins = curr_info.get("next_stop_delayed", 0)
-        print("nested 1")
-        if next_time:
-            # Determine exactly when the bus should hit the next stop
-            expected_arrival = next_time + timedelta(minutes=delayed_mins)
-            
-            if current_time <= expected_arrival:
-                print("nested 2")
-                
-                # Bus is still in transit on the expected leg. 
-                # Just recalculate the dynamic text (e.g., "1.2km to X") without looping stops.
-                curr_stop_time = parse_supabase_time(curr_info.get("default_time"))
-                
-                if curr_stop_time:
-                    print("nested 3")
-                    # curr_stop_time = curr_stop_time + timedelta(minutes=curr_info.get("delayed_by", 0))
-                    
-                    dist = curr_info.get('in_btw_dist')
-                    time_val = curr_info.get('time_taken') # + curr_info.get("delayed_by", 0)
-                    
-                    if dist and time_val:
-                        print("nested 4")
-                        print(curr_info.get("status"))
+    # 1) where does the schedule (with delays) say the bus is?
+    last_idx = -1
+    for i, e in enumerate(exp):
+        if e <= now:
+            last_idx = i
+        else:
+            break
 
-                        if curr_info.get("verified") and "Approching" in curr_info.get("status") :
-                            # Keep the user's verified status intact
-                            print("keep in intected")
-                            return curr_info 
-                        else:
-                            # Update the distance/time string[cite: 6]
-                            print("nested 6")
-                            new_status = get_journey_status(
-                                dist_m=dist,
-                                time_min=time_val,
-                                default_time=curr_stop_time,
-                                curr_stop_name=curr_info.get('stop_name'),
-                                next_stop_name=curr_info.get('next_stop_name')
-                            )
-                            
-                            curr_info["status"] = new_status
-                            curr_info["last_updated_time"] = current_time.isoformat()
-                            return curr_info
+    # 2) let the user-verified anchor override the schedule
+    pending_idx = None      # stop the bus is reported NOT to have reached yet
+    verified = False
+    if anchor and anchor_idx is not None:
+        if anchor["event"] == "not-arrived":
+            if now <= exp[anchor_idx] + timedelta(minutes=OVERDUE_RELEASE_MIN):
+                pending_idx = anchor_idx
+                last_idx = min(last_idx, anchor_idx - 1)   # bus is BEFORE that stop
+                verified = True
+        else:  # arrived / departed
+            last_idx = max(last_idx, anchor_idx)
+            verified = (last_idx == anchor_idx)
 
-    # 3. Slow Path: If the bus breached the expected arrival time, recalculate the whole state
-    print("before _calc_curr_eta calling")
-    new_curr_info = __calculate_curr_eta(stops, existing_curr_info=curr_info)
-    
-    if new_curr_info:
-        # Update the payload and write back to Redis[cite: 1]
-        cache_data["curr_info"] = new_curr_info
-        Cache.set(cache_key, json.dumps(cache_data), ex=3600)
-        
-    return new_curr_info
+    cur = stops[last_idx] if last_idx >= 0 else None
+    nxt = stops[last_idx + 1] if last_idx + 1 < n else None
+    nxt_exp = exp[last_idx + 1] if nxt else None
+
+    info = {
+        "geom": cur.get("geom") if cur else None,
+        "last_updated_time": now.isoformat(),
+        "stop_name": cur["stop_name"] if cur else None,
+        "stop_order": cur["stop_order"] if cur else -1,
+        "verified": verified,
+        "verified_by": "user" if verified else "system",
+        "contributed": verified,
+        "next_stop_name": nxt["stop_name"] if nxt else None,
+        "next_stop_default_time": nxt["default_time"] if nxt else None,
+        "next_stop_delayed": nxt.get("delayed_by", 0) if nxt else 0,
+        "next_stop_eta": nxt_exp.strftime("%H:%M") if nxt_exp else None,
+        "delayed_by": (cur or nxt or {}).get("delayed_by", 0),
+        "default_time": cur["default_time"] if cur else None,
+        "in_btw_dist": cur.get("in_btw_dist") if cur else None,
+        "time_taken": cur.get("in_btw_time") if cur else None,
+    }
+
+    # 3) status text
+    if cur is None:                                            # nothing has happened yet
+        if pending_idx == 0:
+            info.update(phase="delayed",
+                        status=f"Delayed · expected at {nxt['stop_name']} by {exp[0]:%H:%M}")
+        else:
+            info.update(phase="not_started", status=f"Starts at {exp[0]:%H:%M}")
+
+    elif nxt is None:                                          # at / past the last stop
+        done = now >= exp[last_idx] + timedelta(minutes=DWELL_MIN)
+        info.update(phase="finished" if done else "at_stop",
+                    status="Trip completed" if done else f"Arrived at {cur['stop_name']}")
+
+    elif pending_idx is not None and pending_idx == last_idx + 1:   # user said: not here yet
+        d = nxt.get("delayed_by", 0)
+        if now <= nxt_exp:
+            status = f"Delayed {d} min · expected at {nxt['stop_name']} by {nxt_exp:%H:%M}"
+        else:
+            status = f"Running late · {nxt['stop_name']} not reached yet (was expected {nxt_exp:%H:%M})"
+        info.update(phase="delayed", status=status)
+
+    elif (anchor and anchor["event"] == "arrived" and anchor_idx == last_idx
+          and now - datetime.fromisoformat(anchor["reported_at"]) < timedelta(minutes=DWELL_MIN)):
+        info.update(phase="at_stop", status=f"Arrived at {cur['stop_name']}")
+
+    else:                                                      # in transit between cur -> nxt
+        dist = cur.get("in_btw_dist") or 0
+        leg_min = max((nxt_exp - exp[last_idx]).total_seconds() / 60.0, 1.0)   # delayed leg length
+        elapsed = max((now - exp[last_idx]).total_seconds() / 60.0, 0.0)
+        remaining = dist * (1 - min(elapsed / leg_min, 1.0))
+        if elapsed < 1:
+            status = f"Departed {cur['stop_name']}"
+        elif remaining < 50:
+            status = f"Arriving at {nxt['stop_name']}"
+        else:
+            status = f"{fmt_dist(remaining)} to {nxt['stop_name']}"
+        info.update(phase="in_transit", status=status)
+
+    return info
+
+
+def build_payload(state: dict, now: datetime | None = None) -> dict:
+    now = now or clock.now()
+    return {
+        "route_info": state["route_info"],
+        "curr_info": compute_curr_info(state["route_info"]["stops"], state.get("anchor"), now),
+    }
+
+
+def get_curr_info(bus_number: str, state: dict | None = None, now: datetime | None = None):
+    now = now or clock.now()
+    if state is None:
+        _, state = load_state(bus_number, now)
+    return compute_curr_info(state["route_info"]["stops"], state.get("anchor"), now)

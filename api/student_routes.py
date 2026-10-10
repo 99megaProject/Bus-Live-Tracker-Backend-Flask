@@ -55,11 +55,13 @@ def _validate_student_payload(payload: dict, created_by: str):
     uni_id = payload.get("uni_id")
     password = payload.get("password")
     phone = payload.get("phone")
+    bus_id = payload.get("bus_id")
+    route_id = payload.get("route_id")
 
     stop_id = payload.get("stop_id")
     meta = payload.get("meta", {})  # e.g. {"roll_number": "21CS045", "class": "10-B"}
 
-    if not all([name, email, password, stop_id, uni_id, phone]):
+    if not all([name, email, password, stop_id, uni_id, phone,bus_id,route_id]):
         return None, "name, email, password, uni_id, phone and stop_id are required"
 
     if not isinstance(meta, dict):
@@ -76,6 +78,8 @@ def _validate_student_payload(payload: dict, created_by: str):
         "is_active": True,
         "created_by": created_by,
         "meta": meta,
+        "bus_id" : bus_id,
+        "route_id" : route_id
     }, None
 
 
@@ -88,6 +92,8 @@ def _public_student(user: dict) -> dict:
         "stop_id": user.get("stop_id"),
         "meta": user.get("meta", {}),
         "is_active": user.get("is_active", True),
+        "bus_id" : user.get("bus_id"),
+        "route_id" : user.get("route_id")
     }
 
 
