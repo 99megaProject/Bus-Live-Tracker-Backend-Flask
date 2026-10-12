@@ -1,27 +1,25 @@
+import os
+
 from flask import Flask
 from flask_cors import CORS
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 from config import Config
 from api.admin_routes import admin_bp
-from api.student_routes import student_bp   # add as each role is built
+from api.student_routes import student_bp
 from api.teacher_routes import teacher_bp
 from api.driver_routes import driver_bp
 from api.eta_engine import eta_bp
 from api.contribution_engine import contrib_bp
 
 
-import os
-from debug_engine import debug_bp
-
-
 def create_app() -> Flask:
     Config.validate()
 
     app = Flask(__name__)
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)   # behind Render's proxy
 
-    # Enable CORS for all domains, allowing cookies/credentials
-    CORS(app, supports_credentials=True)
-    # CORS(app, origins=["http://localhost:5173","http://10.133.200.19:5173"], supports_credentials=True)
+    CORS(app, origins=Config.FRONTEND_ORIGINS, supports_credentials=True)
 
     app.register_blueprint(admin_bp)
     app.register_blueprint(student_bp)
@@ -30,12 +28,10 @@ def create_app() -> Flask:
     app.register_blueprint(eta_bp)
     app.register_blueprint(contrib_bp)
 
-   
-
-    if os.getenv("ENABLE_DEBUG_ROUTES") == "1":
+    # Debug tooling: local only, never in production
+    if os.getenv("ENABLE_DEBUG_ROUTES") == "1" and not Config.IS_PROD:
+        from debug_engine import debug_bp
         app.register_blueprint(debug_bp)
-
-
 
     @app.get("/health")
     def health():
